@@ -15,12 +15,13 @@
  *     lookups.js's inUseError); the rest are removed as usual.
  *   - afterRemove({ ids, ownerId }) — runs inside the soft-delete's own
  *     transaction, with the ids that were actually removed.
- * Only the three entities below need any — the rest of the registry is plain
+ * Only the four entities below need any — the rest of the registry is plain
  * owner-scoped CRUD the engine already handles, so they deliberately have no
  * entry here.
  */
 import accounts from './accounts.js'
 import categories from './categories.js'
 import transactions from './transactions.js'
+import recurringTemplates from './recurringTemplates.js'
 
-export default { accounts, categories, transactions }
+export default { accounts, categories, transactions, recurringTemplates }

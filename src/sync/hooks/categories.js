@@ -1,9 +1,8 @@
 import pg from '#util/pg'
 import { isUuid } from '#util/uuid'
-import { baseCurrencyOf, currentCurrencies, idsWithOperations, currencyLockedError, refuseInUse } from './lookups.js'
+import { baseCurrencyOf, refuseInUse } from './lookups.js'
 
 const CATEGORY_REFS = ['category_id', 'subcategory_id']
-const LOCKED_MESSAGE = 'Неможливо змінити валюту категорії — по ній вже є операції'
 const IN_USE_MESSAGE = 'Неможливо видалити категорію — по ній є операції. Її можна архівувати або об’єднати з іншою'
 
 /** category id -> the currency most of its existing operations are in, for the ones that have any. */
@@ -22,9 +21,7 @@ async function dominantCurrencies(ids) {
 }
 
 /**
- * Resolves every category's currency for the whole batch at once, and which
- * of them that would change despite operations already being filed under it
- * (same rule as the accounts hook — see lookups.js's currencyLockedError).
+ * Resolves every category's currency for the whole batch at once.
  *
  * Subcategories never carry their own currency — they inherit the parent's,
  * so storing one would just be a second source of truth to drift. A
@@ -32,25 +29,26 @@ async function dominantCurrencies(ids) {
  * client that didn't send one) adopts the currency most of its existing
  * operations are already in, and only falls back to the owner's base
  * currency when there's nothing to infer from.
+ *
+ * Unlike an account's (see the accounts hook), a category's currency may
+ * change while it has operations: each operation keeps the currency of its
+ * category-side amount in its own toCurrency (see
+ * migrations/1790500000000_add-to-currency.js), so nothing already recorded
+ * is re-read in the new one — the frontend converts it for the category's
+ * totals at the rate of the operation's day.
  */
 async function prepare({ items, ownerId }) {
   const missing = items.filter((body) => !body.parentId && !body.currency).map((body) => body.id)
   const dominant = await dominantCurrencies(missing)
   const baseCurrency = missing.some((id) => !dominant.has(id)) ? await baseCurrencyOf(ownerId) : undefined
   const resolveCurrency = (body) => (body.parentId ? null : body.currency || dominant.get(body.id) || baseCurrency)
-
-  // Categories are shared across the family, so no owner filter here.
-  const current = await currentCurrencies('categories', items.map((body) => body.id))
-  const changing = items.filter((body) => current.get(body.id) && current.get(body.id) !== resolveCurrency(body)).map((body) => body.id)
-  const locked = await idsWithOperations(changing, CATEGORY_REFS)
-  return { resolveCurrency, locked }
+  return { resolveCurrency }
 }
 
 export default {
   prepare,
 
-  beforeCreate({ id, body, ctx }) {
-    if (ctx.locked.has(id)) throw currencyLockedError(LOCKED_MESSAGE)
+  beforeCreate({ body, ctx }) {
     return {
       ...body,
       currency: ctx.resolveCurrency(body),

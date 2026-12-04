@@ -127,6 +127,11 @@ export const registry = {
       col('subcategoryId', { default: null, ref: 'categories' }),
       col('amount'),
       col('toAmount', { default: null }),
+      // The currency toAmount is in, kept with it so a category can change
+      // currency without re-reading its history (see
+      // migrations/1790500000000_add-to-currency.js). hooks/transactions.js
+      // fills it in for a client from before it.
+      col('toCurrency', { default: null }),
       col('currency'),
       col('note', { default: null }),
       col('templateId', { default: null }),
@@ -149,6 +154,7 @@ export const registry = {
       col('subcategoryId', { default: null, ref: 'categories' }),
       col('amount'),
       col('toAmount', { default: null }),
+      col('toCurrency', { default: null }), // same as on transactions — see hooks/recurringTemplates.js
       col('currency'),
       col('note', { default: null }),
       col('tagIds', { default: [] }),

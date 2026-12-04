@@ -419,6 +419,70 @@ describe('currency lock', () => {
     assert.equal(stored.name, 'renamed')
     assert.equal(stored.currency, 'USD')
   })
+
+  test("a category's currency can change with operations filed under it, each keeping the currency it was recorded in", async () => {
+    const acc = account({ currency: 'UAH' })
+    const cat = category({ currency: 'USD' })
+    await engine.create({ entity: 'accounts', ownerId: A.id, body: acc })
+    await engine.create({ entity: 'categories', ownerId: A.id, body: cat })
+    const tx = transaction(acc.id, { categoryId: cat.id, amount: 4100, toAmount: 100, toCurrency: 'USD' })
+    await engine.create({ entity: 'transactions', ownerId: A.id, body: tx })
+
+    const { body } = await call(A, 'POST', '/categories/bulk', { items: [{ ...cat, currency: 'PLN' }] })
+    assert.deepEqual(body.items.map((item) => item.ok), [true])
+    assert.equal((await row('categories', cat.id)).currency, 'PLN')
+    const stored = await row('transactions', tx.id)
+    assert.equal(stored.to_amount, 100)
+    assert.equal(stored.to_currency, 'USD')
+  })
+})
+
+describe('second amount currency', () => {
+  test('a client from before toCurrency gets the currency its second amount was always in', async () => {
+    const uah = account({ currency: 'UAH' })
+    const eur = account({ currency: 'EUR' })
+    const parent = category({ currency: 'USD' })
+    const child = category({ parentId: parent.id })
+    for (const acc of [uah, eur]) await engine.create({ entity: 'accounts', ownerId: A.id, body: acc })
+    for (const cat of [parent, child]) await engine.create({ entity: 'categories', ownerId: A.id, body: cat })
+
+    const expense = transaction(uah.id, { categoryId: parent.id, subcategoryId: child.id, toAmount: 25 })
+    const viaChild = transaction(uah.id, { categoryId: child.id, toAmount: 5 })
+    const transfer = transaction(uah.id, { type: 'transfer', toAccountId: eur.id, toAmount: 22 })
+    const single = transaction(uah.id, { categoryId: parent.id, toCurrency: 'USD' })
+    const recorded = transaction(uah.id, { categoryId: parent.id, toAmount: 90, toCurrency: 'PLN' })
+    const { body } = await call(A, 'POST', '/transactions/bulk', { items: [expense, viaChild, transfer, single, recorded] })
+    assert.deepEqual(body.items.map((item) => item.ok), [true, true, true, true, true])
+
+    assert.equal((await row('transactions', expense.id)).to_currency, 'USD')
+    assert.equal((await row('transactions', viaChild.id)).to_currency, 'USD') // a subcategory has its parent's
+    assert.equal((await row('transactions', transfer.id)).to_currency, 'EUR')
+    assert.equal((await row('transactions', single.id)).to_currency, null) // no second amount, no currency for it
+    assert.equal((await row('transactions', recorded.id)).to_currency, 'PLN') // sent explicitly, kept as is
+
+    const tpl = template(uah.id, { categoryId: parent.id, toAmount: 25 })
+    const tplResponse = await call(A, 'POST', '/recurring-templates/bulk', { items: [tpl] })
+    assert.deepEqual(tplResponse.body.items.map((item) => item.ok), [true])
+    assert.equal((await row('recurring_templates', tpl.id)).to_currency, 'USD')
+  })
+
+  test('an older client’s edit keeps the currency already stored, unless it changed the amount', async () => {
+    const acc = account({ currency: 'UAH' })
+    const cat = category({ currency: 'USD' })
+    await engine.create({ entity: 'accounts', ownerId: A.id, body: acc })
+    await engine.create({ entity: 'categories', ownerId: A.id, body: cat })
+    const tx = transaction(acc.id, { categoryId: cat.id, amount: 4100, toAmount: 100, toCurrency: 'USD' })
+    await call(A, 'POST', '/transactions/bulk', { items: [tx] })
+    await call(A, 'POST', '/categories/bulk', { items: [{ ...cat, currency: 'PLN' }] })
+
+    const olderClient = { ...tx }
+    delete olderClient.toCurrency
+    await call(A, 'POST', '/transactions/bulk', { items: [{ ...olderClient, note: 'тільки нотатка' }] })
+    assert.equal((await row('transactions', tx.id)).to_currency, 'USD')
+
+    await call(A, 'POST', '/transactions/bulk', { items: [{ ...olderClient, toAmount: 400 }] })
+    assert.equal((await row('transactions', tx.id)).to_currency, 'PLN')
+  })
 })
 
 describe('bulk delete', () => {
@@ -744,5 +808,30 @@ describe('family restore', () => {
     assert.equal(storedTemplate.to_amount, 3)
     assert.deepEqual(storedTemplate.tag_ids, [tag.id])
     assert.equal(storedTemplate.require_confirm, true)
+  })
+
+  test('gives a second amount from an older backup the currency it was recorded in', async () => {
+    const { default: restoreFamilyBackup } = await import('#services/admin/restoreFamilyBackup')
+    const oldOwnerId = uuidv7()
+    const accountRest = { ownerId: oldOwnerId, includeInTotal: true, archived: false, initialBalance: 0 }
+    const uah = { ...account({ currency: 'UAH' }), ...accountRest, order: 0 }
+    const usd = { ...account({ currency: 'USD' }), ...accountRest, order: 1 }
+    const cat = { ...category({ currency: 'PLN' }), ownerId: oldOwnerId, archived: false, order: 0 }
+    const own = { ownerId: oldOwnerId, participantIds: [oldOwnerId] }
+    const expense = { ...transaction(uah.id, { categoryId: cat.id, toAmount: 40 }), ...own }
+    const transfer = { ...transaction(uah.id, { type: 'transfer', toAccountId: usd.id, toAmount: 2 }), ...own }
+    const recorded = { ...transaction(uah.id, { categoryId: cat.id, toAmount: 3, toCurrency: 'EUR' }), ...own }
+    const payload = {
+      version: 'family-1',
+      users: [{ id: oldOwnerId, email: A.email }],
+      accounts: [uah, usd],
+      categories: [cat],
+      transactions: [expense, transfer, recorded],
+    }
+
+    await restoreFamilyBackup({ user: A, body: payload })
+    assert.equal((await row('transactions', expense.id)).to_currency, 'PLN')
+    assert.equal((await row('transactions', transfer.id)).to_currency, 'USD')
+    assert.equal((await row('transactions', recorded.id)).to_currency, 'EUR')
   })
 })

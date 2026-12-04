@@ -1,5 +1,6 @@
 import pg from '#util/pg'
 import { isUuid } from '#util/uuid'
+import { toCurrencyResolver } from './lookups.js'
 
 /** account id -> owner id, for every one of `accountIds` that exists — one query for a whole batch. */
 async function accountOwners(accountIds) {
@@ -30,10 +31,18 @@ function participantIds(ownerId, toAccountId, owners) {
 
 export default {
   async prepare({ items }) {
-    return { owners: await accountOwners(items.map((body) => body.toAccountId)) }
+    return {
+      owners: await accountOwners(items.map((body) => body.toAccountId)),
+      toCurrency: await toCurrencyResolver('transactions', items),
+    }
   },
 
+  // toCurrency: see lookups.js's toCurrencyResolver.
   beforeCreate({ body, ownerId, ctx }) {
-    return { ...body, participantIds: participantIds(ownerId, body.toAccountId, ctx.owners) }
+    return {
+      ...body,
+      participantIds: participantIds(ownerId, body.toAccountId, ctx.owners),
+      toCurrency: ctx.toCurrency(body),
+    }
   },
 }

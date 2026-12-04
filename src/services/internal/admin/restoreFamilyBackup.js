@@ -160,6 +160,23 @@ const restoreFamilyBackup = async (req) => {
       remainingCategories = remainingCategories.filter((c) => !batchIds.has(c.id))
     }
 
+    // The currency of a template's/transaction's second amount. A backup from
+    // before toCurrency existed carries the amount alone — always in the
+    // destination account's currency (a transfer) or the category's (an
+    // expense/income), neither of which could change back then while it had
+    // operations, so the backup's own records still say which. Same rule as
+    // sync/hooks/lookups.js's toCurrencyResolver, read off the payload since
+    // rawUpsert runs no hooks.
+    const accountCurrency = new Map((payload.accounts ?? []).map((a) => [a.id, a.currency]))
+    const categoryById = new Map(categories.map((c) => [c.id, c]))
+    const toCurrencyOf = (r) => {
+      if (r.toAmount == null) return null
+      if (r.toCurrency) return r.toCurrency
+      if (r.type === 'transfer') return accountCurrency.get(r.toAccountId) ?? null
+      const category = categoryById.get(r.categoryId)
+      return category?.currency ?? categoryById.get(category?.parentId)?.currency ?? null
+    }
+
     // Templates and receipts both need to exist before transactions (which
     // can reference either via templateId/receiptId) — neither depends on
     // the other, so either order between these two is fine.
@@ -176,6 +193,7 @@ const restoreFamilyBackup = async (req) => {
           subcategoryId: tpl.subcategoryId ?? null,
           amount: tpl.amount,
           toAmount: tpl.toAmount ?? null,
+          toCurrency: toCurrencyOf(tpl),
           currency: tpl.currency,
           note: tpl.note ?? null,
           tagIds: tpl.tagIds ?? [],
@@ -236,6 +254,7 @@ const restoreFamilyBackup = async (req) => {
           subcategoryId: tx.subcategoryId ?? null,
           amount: tx.amount,
           toAmount: tx.toAmount ?? null,
+          toCurrency: toCurrencyOf(tx),
           currency: tx.currency,
           note: tx.note ?? null,
           templateId: tx.templateId ?? null,
