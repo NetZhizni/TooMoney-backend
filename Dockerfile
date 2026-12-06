@@ -1,4 +1,6 @@
-FROM node:24-alpine AS base
+# Major-only tag: every build gets the newest Node 26.x release
+# (the workflow builds with pull: true, so a cached image is never reused).
+FROM node:26-alpine AS base
 WORKDIR /app
 
 FROM base AS deps
