@@ -9,6 +9,8 @@ const patchReceipt = async (req) => {
     merchant: b.merchant,
     date: 'date' in b ? msToDate(b.date) : undefined,
     currency: b.currency,
+    total: b.total,
+    charged_amount: b.chargedAmount,
     note: b.note,
     account_id: b.accountId,
   })

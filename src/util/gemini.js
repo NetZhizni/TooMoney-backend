@@ -99,7 +99,25 @@ const RECEIPT_SCHEMA = {
     currency: {
       type: 'STRING',
       nullable: true,
-      description: 'ISO 4217 currency code, if visible on the receipt',
+      description: 'ISO 4217 code of the currency the receipt is in (RON for "Lei", UAH for "грн", PLN for "zł"), if it can be told',
+    },
+    total: {
+      type: 'NUMBER',
+      nullable: true,
+      description: 'The receipt TOTAL to pay, exactly as printed, in the receipt currency — not a VAT line and not a subtotal',
+    },
+    // Dynamic currency conversion: some terminals print the amount charged
+    // in the card's currency too ("Amount in UAH 1113.55") — when they do,
+    // the app can fill in "Charged" by itself instead of asking for it.
+    chargedAmount: {
+      type: 'NUMBER',
+      nullable: true,
+      description: 'Amount charged in the card currency, only if the receipt itself prints it (DCC), else null',
+    },
+    chargedCurrency: {
+      type: 'STRING',
+      nullable: true,
+      description: 'ISO 4217 code of chargedAmount, or null',
     },
     // Позиції чека по одній, кожна зі своєю категорією — групування в
     // операції робить уже scanReceipt.js (детерміновано), а не модель:
@@ -127,14 +145,32 @@ const RECEIPT_SCHEMA = {
             nullable: true,
             description: 'id of a subcategory (child of categoryId) from the list below, or null',
           },
+          // What the app offers to create: a category for an item none of
+          // the listed ones fit, or a subcategory under the broad category an
+          // item landed in (see scanReceipt.js's normalizeSuggestion).
+          suggestedCategory: {
+            type: 'OBJECT',
+            nullable: true,
+            description: 'A new category to offer for this item: when categoryId is null, or a subcategory of its own categoryId when it has no subcategoryId (rule 11); else null',
+            properties: {
+              name: { type: 'STRING', description: 'Short category name' },
+              parentId: {
+                type: 'STRING',
+                nullable: true,
+                description: 'id of an existing top-level category the new one belongs under as a subcategory, or null for a new top-level category',
+              },
+            },
+            required: ['name', 'parentId'],
+            propertyOrdering: ['name', 'parentId'],
+          },
         },
-        required: ['name', 'amount', 'type', 'categoryId', 'subcategoryId'],
-        propertyOrdering: ['name', 'amount', 'type', 'categoryId', 'subcategoryId'],
+        required: ['name', 'amount', 'type', 'categoryId', 'subcategoryId', 'suggestedCategory'],
+        propertyOrdering: ['name', 'amount', 'type', 'categoryId', 'subcategoryId', 'suggestedCategory'],
       },
     },
   },
   required: ['items'],
-  propertyOrdering: ['merchant', 'date', 'currency', 'items'],
+  propertyOrdering: ['merchant', 'date', 'currency', 'total', 'chargedAmount', 'chargedCurrency', 'items'],
 }
 
 /**
@@ -176,12 +212,19 @@ function buildPrompt(categories, locale) {
 
 Task:
 1. List EVERY item/service on the receipt as a separate entry in "items" — do not merge or group items, even if they look related. Grouping is done later by the app.
-2. Classify EACH item independently, as if it were the only item on the receipt. Different items on one receipt very often belong to different categories (e.g. a coffee drink -> a coffee/cafe category, a croissant or bread -> groceries/food) — never copy one item's category onto the others.
+2. Classify EACH item independently, as if it were the only item on the receipt. Read its name in the receipt's own language first — names are often abbreviated, and some words mislead (Romanian "fructe de mare" is seafood, not fruit). Different items on one receipt very often belong to different categories (e.g. a coffee drink -> a coffee/cafe category, a croissant or bread -> groceries/food) — never copy one item's category onto the others.
 3. For each item, first check whether one of the SUBCATEGORIES listed below matches it precisely — subcategories are more specific than their parent, so prefer a matching subcategory whenever one fits, and only fall back to a bare parent category when no subcategory applies. Use ONLY ids from the list below (never invent one). If you pick a subcategory, return BOTH its parent categoryId AND the subcategoryId. If nothing fits, set categoryId and subcategoryId to null.
-4. amount — a positive number: the final price actually paid for that line (after the line's discount, e.g. if 33.90 is crossed out and 20.34 is shown, use 20.34). Don't include crossed-out prices, subtotals, totals, cashback or bonus lines as items.
+4. amount — a positive number: the final price actually paid for that line (after the line's discount, e.g. if 33.90 is crossed out and 20.34 is shown, use 20.34). A discount is often printed as its own line right under the item (DISCOUNT / REDUCERE / RABAT / RABATT / SLEVA / ЗНИЖКА / СКИДКА, usually with a minus, e.g. "DISCOUNT 22.49-"): subtract it from that item's amount (29.99 with "DISCOUNT 22.49-" under it -> 7.50) and never list the discount line as an item. Don't include crossed-out prices, subtotals, totals, cashback or bonus lines as items. Check yourself: the items' amounts should add up to "total" (rule 9); if they add up to more, look again for discount lines you missed.
 5. type — "expense" for an ordinary purchase (almost always), "income" only if this is clearly a refund/return receipt.
 6. Don't invent amounts or items that aren't visible in the photo. If the photo is unclear, do your best with what's legible.
 7. "name" — the item name as printed on the receipt (no translation needed). Only if it isn't legible, write a short generic name in ${languageName}.
+8. "currency" — the ISO 4217 code of the currency the receipt is in, normalized from whatever is printed: "Lei"/"RON" -> RON, "грн"/"₴" -> UAH, "zł" -> PLN, "€" -> EUR, "Kč" -> CZK, "Ft" -> HUF. Use the merchant's country if no currency is printed at all. null only if there is no way to tell.
+9. "total" — the final TOTAL to pay, as printed (TOTAL / SUMA / ВСЬОГО / РАЗОМ / TOTAL DE PLATA). Not a VAT/TVA/ПДВ line, not a subtotal before a discount, not the cash tendered or the change. null if not visible.
+10. "chargedAmount"/"chargedCurrency" — only if the receipt or the card slip itself prints the amount converted into the card's currency (dynamic currency conversion, e.g. "Amount in UAH 1113.55"). Otherwise both null. Never compute it yourself.
+11. "suggestedCategory" — a category the app offers to create, so the user can add it in one tap. "name" — a short (1–3 words) name in ${languageName}, as general as a category should be (e.g. "Household goods", not the product's name). Give items that belong together the same name, and never propose a name the list below already has under the same parent. Two cases:
+   a) An item whose categoryId is null: prefer making the new category a subcategory of an existing top-level category it logically belongs under — then "parentId" is that category's id (same kind — expense or income — as the item). Only if none fits, "parentId" is null.
+   b) An item you put in a broad top-level category with no subcategoryId, because none of its listed subcategories fits (groceries, household, health…): propose a subcategory of THAT category — "parentId" is the item's own categoryId — that splits it the way a family would want to track it, e.g. groceries into "Meat and fish", "Vegetables and fruit", "Dairy", "Tea and coffee". Keep these few and broad. null if the category doesn't need splitting (one taxi ride, one cinema ticket), and null rather than a catch-all like "Other groceries" or "Miscellaneous" — the category itself already is that.
+   For an item with a subcategoryId, suggestedCategory is null.
 
 ${formatCategoriesForPrompt(categories)}
 

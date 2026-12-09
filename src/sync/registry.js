@@ -186,7 +186,13 @@ export const registry = {
     columns: [
       col('merchant', { default: null }),
       col('date', { date: true, default: null }),
+      // The receipt's own currency (lei on a lei receipt, whatever the
+      // paying account's is). `total` is its TOTAL in that currency,
+      // `chargedAmount` what the account was actually charged, in the
+      // account's — see migrations/1790600000000_add-receipt-totals.js.
       col('currency', { default: null }),
+      col('total', { default: null }),
+      col('chargedAmount', { default: null }),
       col('note', { default: null }),
       col('accountId', { default: null, ref: 'accounts' }),
     ],

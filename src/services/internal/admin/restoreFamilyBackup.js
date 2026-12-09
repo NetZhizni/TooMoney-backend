@@ -217,6 +217,8 @@ const restoreFamilyBackup = async (req) => {
           merchant: r.merchant ?? null,
           date: r.date,
           currency: r.currency ?? null,
+          total: r.total ?? null,
+          chargedAmount: r.chargedAmount ?? null,
           note: r.note ?? null,
           accountId: r.accountId ?? null,
         },

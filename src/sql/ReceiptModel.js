@@ -4,20 +4,24 @@ import { buildPatchSet, listAll as listAllRows, listOwned, softDelete } from './
 /**
  * A receipt is purely a grouping label for the transactions saved from one
  * scanned photo (see #services/receipt/scanReceipt, which itself writes
- * nothing) — `merchant`/`date`/`currency` here are the same fields Gemini
- * extracted, just persisted once the user actually keeps at least one
+ * nothing) — `merchant`/`date`/`currency`/`total` here are the same fields
+ * Gemini extracted, just persisted once the user actually keeps at least one
  * operation from the scan, instead of living only in the scan response.
+ * `chargedAmount` is what the paying account was actually charged, in its
+ * own currency, when that differs from the receipt's.
  */
 class ReceiptModel {
   /** @returns {Promise<Object>} */
-  static async upsert({ id, ownerId, merchant = null, date = null, currency = null, note = null, accountId = null }) {
+  static async upsert({ id, ownerId, merchant = null, date = null, currency = null, total = null, chargedAmount = null, note = null, accountId = null }) {
     const query = `
-      INSERT INTO receipts (id, owner_id, merchant, date, currency, note, account_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      INSERT INTO receipts (id, owner_id, merchant, date, currency, total, charged_amount, note, account_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       ON CONFLICT (id) DO UPDATE SET
         merchant = EXCLUDED.merchant,
         date = EXCLUDED.date,
         currency = EXCLUDED.currency,
+        total = EXCLUDED.total,
+        charged_amount = EXCLUDED.charged_amount,
         note = EXCLUDED.note,
         account_id = EXCLUDED.account_id,
         updated_at = CURRENT_TIMESTAMP,
@@ -25,7 +29,7 @@ class ReceiptModel {
       WHERE receipts.owner_id = EXCLUDED.owner_id
       RETURNING *
     `
-    const values = [id, ownerId, merchant, date, currency, note, accountId]
+    const values = [id, ownerId, merchant, date, currency, total, chargedAmount, note, accountId]
     const result = await pg.query(query, values)
     return result.rows[0]
   }

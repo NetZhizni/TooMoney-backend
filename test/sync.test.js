@@ -248,6 +248,49 @@ describe('bulk upsert', () => {
     assert.equal(byId.get(card.id).creditLimit, 20000.5)
     assert.equal(byId.get(cash.id).creditLimit, null)
   })
+
+  test('a receipt keeps its total and charged amount; one sent without them has none', async () => {
+    const card = account()
+    await call(A, 'POST', '/accounts/bulk', { items: [card] })
+    const abroad = { id: uuidv7(), merchant: 'Kaufland', date: Date.now(), currency: 'RON', total: 120.23, chargedAmount: 1113.55, accountId: card.id }
+    const local = { id: uuidv7(), merchant: 'АТБ', date: Date.now(), currency: 'UAH', accountId: card.id }
+    const { body } = await call(A, 'POST', '/receipts/bulk', { items: [abroad, local] })
+    assert.deepEqual(body.items.map((item) => item.ok), [true, true])
+    const stored = await row('receipts', abroad.id)
+    assert.equal(stored.total, 120.23)
+    assert.equal(stored.charged_amount, 1113.55)
+    assert.equal((await row('receipts', local.id)).charged_amount, null)
+
+    const { body: pulled } = await call(A, 'POST', '/receipts/by-ids', { ids: [abroad.id, local.id] })
+    const byId = new Map(pulled.items.map((item) => [item.id, item]))
+    assert.equal(byId.get(abroad.id).currency, 'RON')
+    assert.equal(byId.get(abroad.id).total, 120.23)
+    assert.equal(byId.get(abroad.id).chargedAmount, 1113.55)
+    assert.equal(byId.get(local.id).total, null)
+    assert.equal(byId.get(local.id).chargedAmount, null)
+
+    // The bank settles the hold at a different figure a day later.
+    const settled = { ...abroad, chargedAmount: 1115.2 }
+    await call(A, 'POST', '/receipts/bulk', { items: [settled] })
+    assert.equal((await row('receipts', abroad.id)).charged_amount, 1115.2)
+  })
+
+  test('a receipt keeps its change as a transfer next to its expenses', async () => {
+    const euros = account({ currency: 'EUR' })
+    const lei = account({ currency: 'RON' })
+    const taxi = category()
+    await call(A, 'POST', '/accounts/bulk', { items: [euros, lei] })
+    await call(A, 'POST', '/categories/bulk', { items: [taxi] })
+    const receipt = { id: uuidv7(), merchant: 'Taxi', date: Date.now(), currency: 'RON', total: 200, chargedAmount: 40, accountId: euros.id }
+    await call(A, 'POST', '/receipts/bulk', { items: [receipt] })
+    const ride = transaction(euros.id, { categoryId: taxi.id, amount: 40, currency: 'EUR', toAmount: 200, toCurrency: 'RON', receiptId: receipt.id })
+    const change = transaction(euros.id, { type: 'transfer', toAccountId: lei.id, amount: 10, currency: 'EUR', toAmount: 50, toCurrency: 'RON', receiptId: receipt.id })
+    const { body } = await call(A, 'POST', '/transactions/bulk', { items: [ride, change] })
+    assert.deepEqual(body.items.map((item) => item.ok), [true, true])
+    const stored = await row('transactions', change.id)
+    assert.equal(stored.receipt_id, receipt.id)
+    assert.equal(stored.to_currency, 'RON')
+  })
 })
 
 describe('participantIds', () => {
@@ -808,6 +851,21 @@ describe('family restore', () => {
     assert.equal(storedTemplate.to_amount, 3)
     assert.deepEqual(storedTemplate.tag_ids, [tag.id])
     assert.equal(storedTemplate.require_confirm, true)
+  })
+
+  test('brings back a receipt paid in another currency with its total and charged amount', async () => {
+    const { default: restoreFamilyBackup } = await import('#services/admin/restoreFamilyBackup')
+    const oldOwnerId = uuidv7()
+    const card = { ...account(), ownerId: oldOwnerId, includeInTotal: true, archived: false, order: 0, initialBalance: 0 }
+    const receipt = { id: uuidv7(), ownerId: oldOwnerId, merchant: 'Kaufland', date: Date.now(), currency: 'RON', total: 120.23, chargedAmount: 1113.55, accountId: card.id }
+    const older = { id: uuidv7(), ownerId: oldOwnerId, merchant: 'АТБ', date: Date.now(), currency: 'UAH', accountId: card.id }
+    const payload = { version: 'family-1', users: [{ id: oldOwnerId, email: A.email }], accounts: [card], receipts: [receipt, older] }
+
+    await restoreFamilyBackup({ user: A, body: payload })
+    const stored = await row('receipts', receipt.id)
+    assert.equal(stored.total, 120.23)
+    assert.equal(stored.charged_amount, 1113.55)
+    assert.equal((await row('receipts', older.id)).total, null)
   })
 
   test('gives a second amount from an older backup the currency it was recorded in', async () => {
