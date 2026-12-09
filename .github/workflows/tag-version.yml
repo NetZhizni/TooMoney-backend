@@ -1,0 +1,77 @@
+name: Tag version
+
+# Runs on every push to main (a merged pull request included), not only on
+# package.json changes: if a previous run failed, the next push retries the
+# missing tag. The tag is v<version> from package.json, put on the pushed
+# commit. A version that already has its tag is skipped, so a push that doesn't
+# bump the version is a no-op. Nothing is tagged unless the tests pass.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag-version
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+          cache: npm
+      - run: npm ci
+      # An in-memory Postgres (PGlite): no database or .env needed.
+      - run: npm test
+
+  tag:
+    needs: tests
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version from package.json
+        id: version
+        run: |
+          VERSION=$(jq -r '.version' package.json)
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json has no X.Y.Z version: $VERSION"
+            exit 1
+          fi
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create tag
+        id: tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "Tag $TAG already exists, skipping."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A tag pushed with GITHUB_TOKEN starts no workflow, so docker-publish's
+      # `tags: v*.*.*` trigger never sees it. A workflow_dispatch is the one
+      # event GITHUB_TOKEN may start: run it on the tag for the X.Y.Z, X.Y and
+      # X images.
+      - name: Build the versioned Docker image
+        if: steps.tag.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

@@ -7,4 +7,5 @@ pg_data
 .gitignore
 .claude
 README.md
+CLAUDE.md
 npm-debug.log
