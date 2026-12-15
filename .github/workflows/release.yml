@@ -1,0 +1,127 @@
+name: Tag & Release
+
+# Runs on every push to main (a merged pull request included), not only on
+# package.json changes: if a previous run failed, the next push retries the
+# missing tag or release. The tag is v<version> from package.json, put on the
+# pushed commit, and the release notes are that version's section of
+# CHANGELOG.md. A tag or release that already exists is skipped, so a push
+# that doesn't bump the version is a no-op. Nothing is published unless the
+# tests pass.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          check-latest: true
+          cache: npm
+      - run: npm ci
+      # An in-memory Postgres (PGlite): no database or .env needed.
+      - run: npm test
+
+  tag-release:
+    needs: tests
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version from package.json
+        id: version
+        run: |
+          VERSION=$(jq -r '.version' package.json)
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json has no X.Y.Z version: $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check existing tag and release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=false" >> "$GITHUB_OUTPUT"
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Before the tag, so a version without its section is neither tagged
+      # nor released.
+      - name: Extract release notes from CHANGELOG.md
+        if: steps.check.outputs.release == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release_notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release_notes.md"; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/release_notes.md"
+
+      - name: Create tag
+        if: steps.check.outputs.tag == 'false'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
+      # A tag pushed with GITHUB_TOKEN starts no workflow, so docker-publish's
+      # `tags: v*.*.*` trigger never sees it. A workflow_dispatch is the one
+      # event GITHUB_TOKEN may start: run it on the tag for the X.Y.Z, X.Y and
+      # X images.
+      - name: Build the versioned Docker image
+        if: steps.check.outputs.tag == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+
+      - name: Create GitHub release
+        if: steps.check.outputs.release == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        # The CHANGELOG section comes first; --generate-notes appends the
+        # "Full Changelog" compare link.
+        run: |
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release_notes.md" \
+            --generate-notes
+
+      - name: Skip (already released)
+        if: steps.check.outputs.tag == 'true' && steps.check.outputs.release == 'true'
+        run: echo "Tag and release ${{ steps.version.outputs.tag }} already exist, skipping."

@@ -46,3 +46,13 @@ work fully offline and reconcile later:
 - `GET /api/accounts?scope=all` / `GET /api/transactions?scope=all` return the whole family's active records (this app's trust model is full financial transparency between family members, not per-member isolation) — used for the combined-balance view.
 
 See the frontend's `src/db/sync.ts` for the client side of this contract.
+
+## Versions and the changelog
+
+The version in `package.json` goes up with every change to what ships (`src/`, `migrations/`, `Dockerfile`, `docker-entrypoint.sh`, dependencies): MINOR for a feature, PATCH for anything else.
+
+```bash
+npm version patch --no-git-tag-version   # or minor
+```
+
+With the bump, add the version's section to [CHANGELOG.md](CHANGELOG.md) ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)); `npm test` checks that it's there. Once a push to `main` passes the tests, CI tags it `v<version>`, publishes a GitHub release with that section and builds the `ghcr.io/netzhizni/toomoney-backend` images. Don't create version tags or releases yourself.
