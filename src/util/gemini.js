@@ -2,42 +2,47 @@ import axios from 'axios'
 import { languageNameFor } from '#util/locale'
 
 const API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
-const TIMEOUT_MS = 120000
 
-// Моделі free tier, що читають фото і віддають JSON за схемою, від найкращої
-// для розпізнавання чеків до найгіршої (підібрано вручну за лімітами в Google
-// AI Studio та документацією моделей, грудень 2026). Пробуємо їх по черзі в
-// цьому порядку: щойно в поточної закінчується ліміт запитів (429) чи вона
-// знята з продакшна (404) — переходимо до наступної, замість одразу віддавати
-// користувачу помилку. Перші чотири точніші, але мають на free tier лише
-// 20 запитів на день; дві flash-lite в кінці — основний запас, коли ті
-// вичерпано. Останньою має лишатися модель із найбільшим лімітом: саме її
-// помилку (429 з retryDelay) бачить користувач, коли вичерпано всі.
+// Моделі free tier, що читають фото і віддають JSON за схемою, у тому
+// порядку, в якому їх пробуємо: щойно поточна відмовляє (429 — вичерпаний
+// ліміт, 404 — знята, 503 — перевантажена, таймаут) — переходимо до
+// наступної, замість одразу віддавати користувачу помилку.
+//
+// Підібрано заміром (грудень 2026): кожну модель прогнано на справжньому
+// чеку і п'яти синтетичних (UAH, RON зі знижками, PLN, 30 позицій, EUR з
+// DCC). Ці чотири розпізнали все — позиції, суми зі знижками, TOTAL, дату,
+// валюту — за 2–18 с. Відкинуті: gemini-4-hydrogen (жодної відповіді: 503
+// через 10–228 с або таймаут), gemini-3.6/3.7/3.8-flash (так само точні,
+// але 6–45 с і часті 503 "high demand"), gemma-4 (25–130 с, помилки в
+// сумах), gemini-2.5-* і gemini-4-argon (404), pro/omni/neon/carbon (на
+// free tier ліміт вичерпаний одразу).
+//
+// Останньою має лишатися модель із найбільшим лімітом: саме її помилку (429
+// з retryDelay) бачить користувач, коли вичерпано всі.
 const MODELS = [
-  'gemini-4-hydrogen', // 5 RPM / 20 RPD
-  'gemini-3.8-flash', // 5 RPM / 20 RPD
-  'gemini-3.6-flash', // 5 RPM / 20 RPD
-  'gemini-3-flash-preview', // 5 RPM / 20 RPD
-  'gemini-3.5-flash-lite', // 15 RPM / 500 RPD
-  'gemini-3.1-flash-lite', // 15 RPM / 500 RPD
+  'gemini-3-flash-preview', // 5 RPM / 20 RPD; 3–11 с, найточніша з категоріями
+  'gemini-4-helium', // 5–12 с
+  'gemini-3.1-flash-lite', // 15 RPM / 500 RPD; 2–18 с
+  'gemini-3.5-flash-lite', // 15 RPM / 500 RPD; 2–8 с
 ]
 
-// Google's API регулярно віддає транзієнтні 500/503 ("model overloaded"
-// тощо) під час пікового навантаження — це минає за секунди, тож замість
-// одразу здаватись пробуємо ще раз з exponential backoff + jitter (в межах
-// однієї моделі, перш ніж переходити на наступну зі списку MODELS).
-// 429 сюди навмисно НЕ входить — на free tier це найчастіше вичерпана
-// хвилинна/денна квота (retryDelay ~20-40с), а не миттєвий глюк, і
-// обробляється окремо (переходом на наступну модель, без "сліпого" backoff).
-const MAX_ATTEMPTS = 3
-const RETRYABLE_STATUSES = new Set([500, 503])
+// Одна модель — не довше за ATTEMPT_TIMEOUT_MS: моделі зі списку відповідають
+// за 2–18 с навіть на чек із 30 позицій, тож довше — це перевантажена модель,
+// і чекати на неї марно (503 "high demand" приходив і через 58, і через 228 с).
+// Увесь скан — не довше за SCAN_DEADLINE_MS, хоч скільки моделей відмовило:
+// інакше користувач чекає хвилинами, а проксі перед API обриває запит раніше,
+// ніж бекенд відповість. На спробу, якій лишилось менше MIN_ATTEMPT_MS, не
+// варто й починати.
+const ATTEMPT_TIMEOUT_MS = 40_000
+const SCAN_DEADLINE_MS = 90_000
+const MIN_ATTEMPT_MS = 5_000
 
-// Таймаут/обрив з'єднання (без response — ECONNABORTED, ECONNRESET тощо) —
-// рівно 1 спроба на модель: сама спроба вже коштує до TIMEOUT_MS (2хв), і
-// повторний такий самий за тривалістю запит не дає підстав чекати на кращий
-// результат (60с раніше вже не вистачало стабільно). Якщо й ця спроба не
-// вклалась — пробуємо наступну модель, а не чекаємо ще раз на тій самій.
-const MAX_NETWORK_ATTEMPTS = 1
+// Повтор на тій самій моделі — лише для 500 (справді минущий збій). 503
+// "high demand" навмисно ні: перевантаження триває хвилинами, і повтори на
+// тій самій моделі лише додають очікування — одразу наступна модель. 429
+// (вичерпана квота), 404 і таймаут теж ідуть одразу далі.
+const MAX_ATTEMPTS = 2
+const RETRYABLE_STATUSES = new Set([500])
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -54,38 +59,70 @@ function parseRetryDelaySeconds(cause) {
 }
 
 /**
- * Один виклик generateContent до конкретної моделі з ретраями лише
- * транзієнтних помилок (500/503, обрив з'єднання/таймаут). 429 (вичерпана
- * квота) і 404 (модель знята з продакшна) навмисно НЕ ретраяться тут — це
- * не транзієнтні помилки, і рішення "спробувати наступну модель" приймає
- * виклик вище, в extractReceiptFromImage.
+ * Один виклик generateContent до конкретної моделі, не довше за
+ * ATTEMPT_TIMEOUT_MS і не пізніше за `deadline` (epoch ms) усього скану.
+ * Повторює лише 500 (див. RETRYABLE_STATUSES); усе інше кидає одразу — рішення
+ * "спробувати наступну модель" приймає виклик вище, в extractReceiptFromImage.
  */
-async function callModel(model, body, apiKey) {
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+async function callModel(model, body, apiKey, deadline) {
+  for (let attempt = 1; ; attempt++) {
+    // axios вважає timeout: 0 "без таймауту", тож не менше 1 мс.
+    const timeout = Math.max(1, Math.min(ATTEMPT_TIMEOUT_MS, deadline - Date.now()))
     try {
       return await axios.post(`${API_URL}/${model}:generateContent`, body, {
         params: { key: apiKey },
-        timeout: TIMEOUT_MS,
+        timeout,
       })
     } catch (cause) {
-      const status = cause.response?.status
-      const errorStatus = cause.response?.data?.error?.status
-      const isNetworkError = !cause.response // таймаут (ECONNABORTED), обрив з'єднання, DNS тощо
-
-      if (status === 429 || (status === 404 && errorStatus === 'NOT_FOUND')) {
-        throw cause
-      }
-
-      const retryLimit = isNetworkError ? MAX_NETWORK_ATTEMPTS : MAX_ATTEMPTS
-      const isRetryable = RETRYABLE_STATUSES.has(status) || isNetworkError
-      if (attempt < retryLimit && isRetryable) {
-        const backoffMs = 500 * 2 ** (attempt - 1) + Math.random() * 250
+      const backoffMs = 500 + Math.random() * 250
+      const retryable = RETRYABLE_STATUSES.has(cause.response?.status)
+      if (retryable && attempt < MAX_ATTEMPTS && deadline - Date.now() - backoffMs >= MIN_ATTEMPT_MS) {
         await sleep(backoffMs)
         continue
       }
       throw cause
     }
   }
+}
+
+/**
+ * Категорії в промпті йдуть під короткими id (c1, c2, …), а не під своїми
+ * UUID: модель переписує id у відповідь для кожної позиції, і довгі UUID
+ * flash-lite моделі регулярно псували (брали шматок сусіднього id — такий id
+ * scanReceipt.js відкидає, і позиція лишається без категорії), а самі UUID
+ * роздували відповідь приблизно на 40 % — і час її генерації разом із нею.
+ * Категорія, чий батько не в списку (архівний), зберігає його справжній id:
+ * тоді вона, як і раніше, не потрапляє в промпт.
+ */
+export function aliasCategories(categories) {
+  const aliasOf = new Map(categories.map((c, i) => [c.id, `c${i + 1}`]))
+  const idOf = new Map([...aliasOf].map(([id, alias]) => [alias, id]))
+  const aliased = categories.map((c) => ({
+    ...c,
+    id: aliasOf.get(c.id),
+    parentId: c.parentId ? (aliasOf.get(c.parentId) ?? c.parentId) : null,
+  }))
+  return { aliased, idOf }
+}
+
+/**
+ * Відповідь моделі з короткими id категорій, поверненими у справжні. Те, що
+ * не є коротким id, лишається як є — його відкине звірка в scanReceipt.js.
+ */
+export function unaliasCategories(parsed, idOf) {
+  if (!Array.isArray(parsed?.items)) return parsed
+  const real = (value) => (typeof value === 'string' && idOf.get(value.trim())) || value
+  const items = parsed.items.map((item) => {
+    if (!item || typeof item !== 'object') return item
+    const suggestion = item.suggestedCategory
+    return {
+      ...item,
+      categoryId: real(item.categoryId),
+      subcategoryId: real(item.subcategoryId),
+      suggestedCategory: suggestion && typeof suggestion === 'object' ? { ...suggestion, parentId: real(suggestion.parentId) } : suggestion,
+    }
+  })
+  return { ...parsed, items }
 }
 
 /**
@@ -248,9 +285,10 @@ Return the answer strictly following the given JSON schema.`
  * реальних записів БД — це відповідальність виклику в scanReceipt.js.
  *
  * Моделі зі списку MODELS пробуються по черзі: як тільки поточна впирається
- * в ліміт запитів (429) чи стає недоступною (404/500/503/обрив з'єднання
- * після вичерпаних ретраїв), запит повторюється на наступній моделі зі
- * списку — і лише якщо всі вони вичерпані, користувач отримує помилку.
+ * в ліміт запитів (429) чи стає недоступною (404/500/503/таймаут/обрив
+ * з'єднання), запит повторюється на наступній моделі зі списку — і лише
+ * якщо всі вони вичерпані або минув SCAN_DEADLINE_MS, користувач отримує
+ * помилку.
  *
  * `locale` — код мови інтерфейсу викликача (див. #util/locale), впливає
  * лише на мову згенерованого тексту в промпті (name), нічого не
@@ -269,12 +307,13 @@ export async function extractReceiptFromImage({ imageBase64, mimeType, categorie
     throw error
   }
 
+  const { aliased, idOf } = aliasCategories(categories)
   const body = {
     contents: [
       {
         role: 'user',
         parts: [
-          { text: buildPrompt(categories, locale) },
+          { text: buildPrompt(aliased, locale) },
           { inline_data: { mime_type: mimeType, data: imageBase64 } },
         ],
       },
@@ -293,21 +332,34 @@ export async function extractReceiptFromImage({ imageBase64, mimeType, categorie
     },
   }
 
+  const deadline = Date.now() + SCAN_DEADLINE_MS
   let response
   for (let i = 0; i < MODELS.length; i++) {
     const model = MODELS[i]
     const isLastModel = i === MODELS.length - 1
+    const startedAt = Date.now()
     try {
-      response = await callModel(model, body, apiKey)
+      response = await callModel(model, body, apiKey, deadline)
       break
     } catch (cause) {
       const status = cause.response?.status
+      const outOfTime = deadline - Date.now() < MIN_ATTEMPT_MS
 
-      if (!isLastModel) {
+      if (!isLastModel && !outOfTime) {
         console.warn(
-          `[gemini] Модель "${model}" недоступна (${status || cause.code || cause.message}) — переходжу на "${MODELS[i + 1]}".`,
+          `[gemini] Модель "${model}" недоступна (${status || cause.code || cause.message}, ${Math.round((Date.now() - startedAt) / 1000)} с) — переходжу на "${MODELS[i + 1]}".`,
         )
         continue
+      }
+
+      if (!isLastModel) {
+        const error = new Error(
+          `Gemini did not answer within ${SCAN_DEADLINE_MS / 1000} s (last model "${model}": ${cause.response?.data?.error?.message || cause.message})`,
+        )
+        error.status = 502
+        error.code = 'GEMINI_REQUEST_FAILED'
+        error.cause = cause
+        throw error
       }
 
       if (status === 429) {
@@ -352,7 +404,7 @@ export async function extractReceiptFromImage({ imageBase64, mimeType, categorie
   }
 
   try {
-    return JSON.parse(text)
+    return unaliasCategories(JSON.parse(text), idOf)
   } catch (cause) {
     const error = new Error('Gemini returned invalid JSON')
     error.status = 502

@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-21
+
+### Fixed
+- Receipt scans take seconds again instead of minutes. The first model tried, `gemini-4-hydrogen`, was overloaded: it answered with 503 or not at all, and the API waited up to two minutes on it, with retries, before moving on. A scan could take over five minutes and end in an error. Receipt scans now use `gemini-3-flash-preview`, `gemini-4-helium`, `gemini-3.1-flash-lite` and `gemini-3.5-flash-lite`, the models that read every test receipt correctly in 2–18 seconds.
+- An overloaded model (503) is no longer retried: the API moves on to the next model at once. A model gets 40 seconds at most, and a whole scan 90 seconds, after which the API answers with an error.
+- Categories are sent to Gemini under short ids instead of UUIDs. The lighter models sometimes copied a UUID wrong, which left the line without a category. The answers are also shorter, so scans are faster.
+
 ## [1.0.0] - 2026-12-09
 
 The first tagged version of the TooMoney API.
