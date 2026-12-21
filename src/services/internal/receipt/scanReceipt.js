@@ -41,6 +41,24 @@ function normalizeImage(image, mimeTypeHint) {
   return { base64, mimeType }
 }
 
+// A long receipt comes as its parts, top to bottom (`parts`): the app cuts a
+// tall screenshot so that every part stays legible, where the whole of it,
+// shrunk to one picture, would not be. `image` then still holds the whole
+// receipt in one picture, for servers from before parts, and is ignored.
+const MAX_PARTS = 10
+const MAX_TOTAL_BASE64_LENGTH = 24_000_000 // under express.json's 32mb
+
+/** The photos to read, as `{ base64, mimeType }`: the parts of a long receipt, or the one photo. */
+export function normalizeImages(body) {
+  if (!Array.isArray(body?.parts) || !body.parts.length) return [normalizeImage(body?.image, body?.mimeType)]
+  if (body.parts.length > MAX_PARTS) badRequest(`At most ${MAX_PARTS} parts of a receipt`, 'RECEIPT_IMAGE_TOO_LARGE')
+  const images = body.parts.map((part) => normalizeImage(part?.image, part?.mimeType))
+  if (images.reduce((sum, { base64 }) => sum + base64.length, 0) > MAX_TOTAL_BASE64_LENGTH) {
+    badRequest('Photo is too large — try compressing or cropping it', 'RECEIPT_IMAGE_TOO_LARGE')
+  }
+  return images
+}
+
 // Чеки старші за це — практично завжди не "стара покупка", а Gemini
 // переплутала цифру в році/даті на нечіткому фото (типово 2026 -> 2020).
 // Такі значення відкидаємо як нерозпізнані, а не довіряємо їм наосліп.
@@ -267,16 +285,16 @@ export function capOperations(groups, max = MAX_OPERATIONS) {
  * "фотографія -> розпізнаний чернетковий список", звірений із реальними
  * категоріями, щоб фронту не доводилось самому валідувати вигадані id.
  */
-const scanReceipt = async (req) => {
-  const b = req.body
-  const { base64, mimeType } = normalizeImage(b.image, b.mimeType)
+const scanReceipt = async (req, { signal } = {}) => {
+  const images = normalizeImages(req.body)
   const locale = resolveLocale(req)
 
   const rawCategories = await engine.listRows({ entity: 'categories' })
   const categories = camelizeKeys(rawCategories).filter((c) => !c.archived)
   const categoryById = new Map(categories.map((c) => [c.id, c]))
 
-  const parsed = await extractReceiptFromImage({ imageBase64: base64, mimeType, categories, locale })
+  // `signal` — the app closed the scan (see routers/wrap.js): Gemini stops being asked.
+  const parsed = await extractReceiptFromImage({ images, categories, locale, signal })
 
   const items = (Array.isArray(parsed?.items) ? parsed.items : [])
     .map((item) => normalizeItem(item, categoryById))

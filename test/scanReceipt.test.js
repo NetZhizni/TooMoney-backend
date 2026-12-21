@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { capOperations, groupItems, normalizeCurrency, normalizeItem } from '#services/receipt/scanReceipt'
+import { capOperations, groupItems, normalizeCurrency, normalizeImages, normalizeItem } from '#services/receipt/scanReceipt'
 
 const groceries = { id: '11111111-1111-7111-8111-111111111111', kind: 'expense', parentId: null, name: 'Продукти' }
 const home = { id: '22222222-2222-7222-8222-222222222222', kind: 'expense', parentId: null, name: 'Дім' }
@@ -9,6 +9,29 @@ const salary = { id: '44444444-4444-7444-8444-444444444444', kind: 'income', par
 const categoryById = new Map([groceries, home, dairy, salary].map((c) => [c.id, c]))
 
 const item = (overrides) => ({ name: 'X', amount: 1, type: 'expense', categoryId: null, subcategoryId: null, suggestedCategory: null, ...overrides })
+
+describe('normalizeImages', () => {
+  test('reads one photo, from bare base64 or a data URL', () => {
+    assert.deepEqual(normalizeImages({ image: 'AAAA', mimeType: 'image/png' }), [{ base64: 'AAAA', mimeType: 'image/png' }])
+    assert.deepEqual(normalizeImages({ image: 'data:image/webp;base64,BBBB' }), [{ base64: 'BBBB', mimeType: 'image/webp' }])
+  })
+
+  test('reads the parts of a long receipt in order, and ignores the whole picture sent with them', () => {
+    const body = { image: 'WHOLE', mimeType: 'image/jpeg', parts: [{ image: 'TOP', mimeType: 'image/jpeg' }, { image: 'END', mimeType: 'image/jpeg' }] }
+    assert.deepEqual(normalizeImages(body).map((i) => i.base64), ['TOP', 'END'])
+  })
+
+  test('refuses a part that is missing or in a format Gemini does not read', () => {
+    assert.throws(() => normalizeImages({ parts: [{ image: 'TOP' }, {}] }), { code: 'RECEIPT_IMAGE_REQUIRED' })
+    assert.throws(() => normalizeImages({ parts: [{ image: 'TOP', mimeType: 'image/gif' }] }), { code: 'RECEIPT_UNSUPPORTED_FORMAT' })
+  })
+
+  test('refuses too many parts, or parts too big together', () => {
+    assert.throws(() => normalizeImages({ parts: Array.from({ length: 11 }, () => ({ image: 'A' })) }), { code: 'RECEIPT_IMAGE_TOO_LARGE' })
+    const big = 'A'.repeat(7_000_000)
+    assert.throws(() => normalizeImages({ parts: [{ image: big }, { image: big }, { image: big }, { image: big }] }), { code: 'RECEIPT_IMAGE_TOO_LARGE' })
+  })
+})
 
 describe('normalizeCurrency', () => {
   test('keeps an ISO code, upper-cased', () => {

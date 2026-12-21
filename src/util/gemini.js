@@ -3,10 +3,9 @@ import { languageNameFor } from '#util/locale'
 
 const API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
 
-// Моделі free tier, що читають фото і віддають JSON за схемою, у тому
-// порядку, в якому їх пробуємо: щойно поточна відмовляє (429 — вичерпаний
-// ліміт, 404 — знята, 503 — перевантажена, таймаут) — переходимо до
-// наступної, замість одразу віддавати користувачу помилку.
+// Моделі free tier, що читають фото і віддають JSON за схемою, у порядку
+// переваги: щоразу пробуємо першу з них, що зараз доступна (див.
+// generateWithFallback).
 //
 // Підібрано заміром (грудень 2026): кожну модель прогнано на справжньому
 // чеку і п'яти синтетичних (UAH, RON зі знижками, PLN, 30 позицій, EUR з
@@ -16,9 +15,6 @@ const API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
 // але 6–45 с і часті 503 "high demand"), gemma-4 (25–130 с, помилки в
 // сумах), gemini-2.5-* і gemini-4-argon (404), pro/omni/neon/carbon (на
 // free tier ліміт вичерпаний одразу).
-//
-// Останньою має лишатися модель із найбільшим лімітом: саме її помилку (429
-// з retryDelay) бачить користувач, коли вичерпано всі.
 const MODELS = [
   'gemini-3-flash-preview', // 5 RPM / 20 RPD; 3–11 с, найточніша з категоріями
   'gemini-4-helium', // 5–12 с
@@ -26,10 +22,10 @@ const MODELS = [
   'gemini-3.5-flash-lite', // 15 RPM / 500 RPD; 2–8 с
 ]
 
-// Одна модель — не довше за ATTEMPT_TIMEOUT_MS: моделі зі списку відповідають
+// Одна спроба — не довше за ATTEMPT_TIMEOUT_MS: моделі зі списку відповідають
 // за 2–18 с навіть на чек із 30 позицій, тож довше — це перевантажена модель,
 // і чекати на неї марно (503 "high demand" приходив і через 58, і через 228 с).
-// Увесь скан — не довше за SCAN_DEADLINE_MS, хоч скільки моделей відмовило:
+// Увесь скан — не довше за SCAN_DEADLINE_MS, хоч скільки спроб відмовило:
 // інакше користувач чекає хвилинами, а проксі перед API обриває запит раніше,
 // ніж бекенд відповість. На спробу, якій лишилось менше MIN_ATTEMPT_MS, не
 // варто й починати.
@@ -37,14 +33,56 @@ const ATTEMPT_TIMEOUT_MS = 40_000
 const SCAN_DEADLINE_MS = 90_000
 const MIN_ATTEMPT_MS = 5_000
 
-// Повтор на тій самій моделі — лише для 500 (справді минущий збій). 503
-// "high demand" навмисно ні: перевантаження триває хвилинами, і повтори на
-// тій самій моделі лише додають очікування — одразу наступна модель. 429
-// (вичерпана квота), 404 і таймаут теж ідуть одразу далі.
-const MAX_ATTEMPTS = 2
-const RETRYABLE_STATUSES = new Set([500])
+// Перевантажену модель (503 "high demand", 500, обірване з'єднання) пробуємо
+// знову, а не викреслюємо: у години пік free tier відкидає більшість запитів
+// за 1–2 с, але не всі — заміром (21.12.2026, вечір) helium і обидві lite
+// відповіли лише на 1 запит із 4–8, проте й той прийшов за кілька секунд
+// після відмови тієї ж моделі.
+// Пауза перед новою спробою тієї ж моделі подвоюється з кожною її відмовою
+// (1, 2, 4, 8, 8… с), а тим часом пробуються інші — так кожна модель
+// отримує не більше ~10 запитів за хвилину, у межах її RPM.
+const RETRY_BASE_MS = 1_000
+const RETRY_MAX_MS = 8_000
+const OVERLOAD_STATUSES = new Set([500, 502, 503, 504])
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+// Перевантажена модель часом не відмовляє, а мовчить до таймауту (40 с —
+// чи не половина скану). Тож коли спроба не відповіла за HEDGE_AFTER_MS
+// (успішні відповідають за 2–18 с, здебільшого до 10), паралельно з нею
+// починається наступна, і береться та відповідь, що прийде першою. Більше
+// MAX_IN_FLIGHT спроб одночасно — ні: на free tier кожна з'їдає ліміт.
+const HEDGE_AFTER_MS = 10_000
+const MAX_IN_FLIGHT = 2
+
+/** A promise that resolves to null after `ms`, and a way to drop it early. */
+function timer(ms) {
+  let id
+  const promise = new Promise((resolve) => {
+    id = setTimeout(() => resolve(null), ms)
+  })
+  return { promise, cancel: () => clearTimeout(id) }
+}
+
+/** A promise that resolves to null once `signal` aborts, and a way to stop listening; null without a signal. */
+function onAbort(signal) {
+  if (!signal) return null
+  let listener
+  const promise = new Promise((resolve) => {
+    listener = () => resolve(null)
+    signal.addEventListener('abort', listener, { once: true })
+  })
+  return { promise, cancel: () => signal.removeEventListener('abort', listener) }
+}
+
+/**
+ * The app closed the scan (see routers/wrap.js). Nobody gets this answer —
+ * the connection is gone — so it only ends the scan.
+ */
+function scanCancelledError() {
+  const error = new Error('Receipt scan cancelled: the app closed the request')
+  error.status = 499
+  error.code = 'RECEIPT_SCAN_CANCELLED'
+  return error
+}
 
 /**
  * При 429 Gemini повертає в error.details структуру RetryInfo з полем
@@ -59,30 +97,282 @@ function parseRetryDelaySeconds(cause) {
 }
 
 /**
- * Один виклик generateContent до конкретної моделі, не довше за
- * ATTEMPT_TIMEOUT_MS і не пізніше за `deadline` (epoch ms) усього скану.
- * Повторює лише 500 (див. RETRYABLE_STATUSES); усе інше кидає одразу — рішення
- * "спробувати наступну модель" приймає виклик вище, в extractReceiptFromImage.
+ * Чи 429 — це вичерпаний денний ліміт (QuotaFailure з quotaId на кшталт
+ * "GenerateRequestsPerDayPerProjectPerModel-FreeTier"): тоді retryDelay
+ * нічого не означає, і до кінця скану цю модель пробувати марно.
  */
-async function callModel(model, body, apiKey, deadline) {
-  for (let attempt = 1; ; attempt++) {
-    // axios вважає timeout: 0 "без таймауту", тож не менше 1 мс.
-    const timeout = Math.max(1, Math.min(ATTEMPT_TIMEOUT_MS, deadline - Date.now()))
-    try {
-      return await axios.post(`${API_URL}/${model}:generateContent`, body, {
-        params: { key: apiKey },
-        timeout,
-      })
-    } catch (cause) {
-      const backoffMs = 500 + Math.random() * 250
-      const retryable = RETRYABLE_STATUSES.has(cause.response?.status)
-      if (retryable && attempt < MAX_ATTEMPTS && deadline - Date.now() - backoffMs >= MIN_ATTEMPT_MS) {
-        await sleep(backoffMs)
+function isDailyQuota(cause) {
+  const details = cause.response?.data?.error?.details
+  const quota = details?.find((d) => d['@type']?.includes('QuotaFailure'))
+  return quota?.violations?.some((v) => /PerDay/i.test(v.quotaId ?? '')) ?? false
+}
+
+const isTimeout = (cause) => cause.code === 'ECONNABORTED' || cause.code === 'ETIMEDOUT'
+
+/**
+ * Чи Google відмовив через сам ключ API: недійсний (400 з ErrorInfo.reason
+ * "API_KEY_INVALID"), заблокований, без доступу до Gemini API (403
+ * PERMISSION_DENIED), без автентифікації (401). Тоді жодна модель не
+ * відповість, і виправити це може лише той, хто керує сервером.
+ */
+function isKeyRejected(cause) {
+  const status = cause.response?.status
+  if (status === 401 || status === 403) return true
+  const details = cause.response?.data?.error?.details
+  const info = details?.find((d) => d['@type']?.includes('ErrorInfo'))
+  return /^API_KEY_/.test(info?.reason ?? '')
+}
+
+/**
+ * Одна спроба: POST generateContent до моделі. Завжди виконується (не
+ * кидає): `{ model, response }` або `{ model, cause }`.
+ */
+async function attempt(model, body, apiKey, timeout, signal) {
+  try {
+    const response = await axios.post(`${API_URL}/${model.name}:generateContent`, body, {
+      params: { key: apiKey },
+      timeout,
+      signal,
+    })
+    return { model, response }
+  } catch (cause) {
+    return { model, cause }
+  }
+}
+
+/**
+ * Відповідь моделі, розібрана: `{ parsed }` — JSON за RECEIPT_SCHEMA (об'єкт
+ * зі списком items), або `{ empty }` / `{ invalid }` — Error з причиною (для
+ * логу й помилки скану). Текст збирається з усіх частин відповіді, крім
+ * міркувань: модель може розбити його на кілька частин.
+ */
+export function readAnswer(response) {
+  const candidate = response?.data?.candidates?.[0]
+  const finishReason = candidate?.finishReason
+  const text = (candidate?.content?.parts ?? [])
+    .filter((part) => !part?.thought && typeof part?.text === 'string')
+    .map((part) => part.text)
+    .join('')
+  if (!text.trim()) {
+    // Без кандидатів — фото відхилене ще до генерації (promptFeedback.blockReason).
+    return { empty: new Error(finishReason || response?.data?.promptFeedback?.blockReason || 'empty response') }
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (cause) {
+    return { invalid: new Error(`${cause.message}${finishReason && finishReason !== 'STOP' ? ` (${finishReason})` : ''}`) }
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
+    return { invalid: new Error('the answer has no "items" list') }
+  }
+  return { parsed }
+}
+
+/**
+ * Генерація з повторами, поки якась модель не дасть придатну відповідь;
+ * повертає її розібраний JSON (див. readAnswer). Щоразу береться перша за
+ * MODELS модель, яку зараз можна пробувати; спроба, що мовчить
+ * HEDGE_AFTER_MS, отримує паралельну (див. вище). Модель, що відмовила:
+ * - перевантажена (OVERLOAD_STATUSES, ECONNRESET) — знову після паузи,
+ *   що подвоюється (RETRY_BASE_MS … RETRY_MAX_MS);
+ * - 429 — після retryDelay від Google, а з вичерпаним денним лімітом — ні;
+ * - таймаут (ATTEMPT_TIMEOUT_MS) — ні: ще 40 с на ній — пів скану;
+ * - ключ відхилено (isKeyRejected) — ні, і жодну іншу теж: ключ той самий;
+ * - відповіла порожньо чи не за схемою — ні: інша модель прочитає чек
+ *   по-своєму, а ця, найпевніше, повторила б те саме;
+ * - решта (404 — знята, 400, немає зв'язку з Google) — ні.
+ * Здається, коли минув SCAN_DEADLINE_MS або пробувати вже нічого, з
+ * помилкою за причиною відмов (див. scanFailedError).
+ *
+ * `signal` — застосунок закрив скан (див. routers/wrap.js): спроби, що
+ * тривають, скасовуються, нових не починається — інакше скан, на який уже
+ * ніхто не чекає, і далі витрачав би ліміт free tier.
+ */
+async function generateWithFallback(body, apiKey, signal) {
+  const deadline = Date.now() + SCAN_DEADLINE_MS
+  const models = MODELS.map((name) => ({ name, nextAt: 0, overloads: 0, out: false, retryAt: null }))
+  // Остання відмова кожного роду — за ними scanFailedError обирає причину.
+  const seen = {
+    overloaded: null,
+    rateLimited: null,
+    keyRejected: null,
+    emptyAnswer: null,
+    invalidAnswer: null,
+    unreachable: null,
+    notFound: null,
+    other: null,
+  }
+  const running = new Map() // model -> { promise, controller, startedAt }
+  let lastStartedAt = -Infinity
+  const cancelled = onAbort(signal)
+
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        console.warn(`[gemini] Скан скасовано застосунком — спроб перервано: ${running.size}.`)
+        throw scanCancelledError()
+      }
+      const now = Date.now()
+      const idle = models.filter((m) => !m.out && !running.has(m))
+      const ready = idle.find((m) => m.nextAt <= now)
+      const mayStart =
+        deadline - now >= MIN_ATTEMPT_MS && (running.size === 0 || (running.size < MAX_IN_FLIGHT && now - lastStartedAt >= HEDGE_AFTER_MS))
+      if (ready && mayStart) {
+        const controller = new AbortController()
+        const timeout = Math.min(ATTEMPT_TIMEOUT_MS, deadline - now)
+        running.set(ready, { promise: attempt(ready, body, apiKey, timeout, controller.signal), controller, startedAt: now })
+        lastStartedAt = now
         continue
       }
-      throw cause
+
+      // Коли можна почати наступну спробу: щойно звільниться модель, але не
+      // раніше, ніж поточна промовчить HEDGE_AFTER_MS.
+      let startAt = Infinity
+      if (idle.length && running.size < MAX_IN_FLIGHT) {
+        startAt = Math.max(Math.min(...idle.map((m) => m.nextAt)), running.size ? lastStartedAt + HEDGE_AFTER_MS : 0, now)
+        if (startAt > deadline - MIN_ATTEMPT_MS) startAt = Infinity
+      }
+      if (!running.size && startAt === Infinity) break
+
+      const wake = startAt === Infinity ? null : timer(startAt - now)
+      const result = await Promise.race([
+        ...[...running.values()].map((r) => r.promise),
+        ...(wake ? [wake.promise] : []),
+        ...(cancelled ? [cancelled.promise] : []),
+      ])
+      wake?.cancel()
+      if (!result) continue
+
+      const { model, response, cause } = result
+      const { startedAt } = running.get(model)
+      running.delete(model)
+      const seconds = Math.round((Date.now() - startedAt) / 1000)
+      if (response) {
+        const answer = readAnswer(response)
+        if (answer.parsed) return answer.parsed
+        model.out = true
+        if (answer.empty) seen.emptyAnswer = answer.empty
+        else seen.invalidAnswer = answer.invalid
+        const what = answer.empty ? `порожня відповідь (${answer.empty.message})` : `пошкоджена відповідь (${answer.invalid.message})`
+        console.warn(`[gemini] Модель "${model.name}": ${what} за ${seconds} с — пробуємо інші.`)
+        continue
+      }
+      const outcome = recordFailure(model, cause, seen, models)
+      const status = cause.response?.status
+      console.warn(`[gemini] Модель "${model.name}": ${status || cause.code || cause.message} за ${seconds} с — ${outcome}.`)
     }
+  } finally {
+    // Відповідь уже є (чи скан здався або скасований): решта спроб нікому не потрібна.
+    for (const { controller } of running.values()) controller.abort()
+    cancelled?.cancel()
   }
+
+  throw scanFailedError(seen, models)
+}
+
+/** Коли (і чи) пробувати модель знову після її відмови; повертає опис для логу. */
+function recordFailure(model, cause, seen, models) {
+  const status = cause.response?.status
+  if (status === 429) {
+    seen.rateLimited = cause
+    const retrySeconds = parseRetryDelaySeconds(cause)
+    if (isDailyQuota(cause) || retrySeconds == null) {
+      model.out = true
+      return isDailyQuota(cause) ? 'денний ліміт вичерпано' : 'ліміт вичерпано'
+    }
+    model.retryAt = Date.now() + retrySeconds * 1000
+    model.nextAt = model.retryAt
+    return `ліміт, повтор через ${Math.ceil(retrySeconds)} с`
+  }
+  if (isTimeout(cause)) {
+    seen.overloaded = cause
+    model.out = true
+    return 'не відповіла вчасно'
+  }
+  if (OVERLOAD_STATUSES.has(status) || cause.code === 'ECONNRESET') {
+    seen.overloaded = cause
+    const pause = Math.min(RETRY_BASE_MS * 2 ** model.overloads, RETRY_MAX_MS)
+    model.overloads++
+    model.nextAt = Date.now() + pause * (0.8 + Math.random() * 0.4)
+    return `перевантажена, повтор через ~${Math.round(pause / 1000)} с`
+  }
+  model.out = true
+  if (isKeyRejected(cause)) {
+    seen.keyRejected = cause
+    for (const m of models) m.out = true
+    return 'ключ API відхилено — інші моделі не пробуємо'
+  }
+  if (!cause.response && cause.code) {
+    seen.unreachable = cause
+    return 'немає зв’язку з Google'
+  }
+  if (status === 404) {
+    seen.notFound = cause
+    return 'модель знята'
+  }
+  seen.other = cause
+  return 'відмовила'
+}
+
+/**
+ * Помилка скану, на який жодна модель не дала придатної відповіді, з `.code` за причиною
+ * (за ним фронтенд підбирає текст для користувача), від найпевнішої:
+ * - GEMINI_KEY_INVALID — Google відхилив ключ API (isKeyRejected): з ним не
+ *   відповість жодна модель, хоч би що ще трапилось;
+ * - GEMINI_OVERLOADED — котрась із моделей була перевантажена (503,
+ *   таймаут): за кілька хвилин, найпевніше, вдасться;
+ * - GEMINI_RATE_LIMITED — усі моделі уперлися в ліміт запитів (429), з
+ *   retrySeconds — коли звільниться найближча, якщо Google це сказав;
+ * - GEMINI_EMPTY_RESPONSE / GEMINI_INVALID_JSON — моделі, що відповіли,
+ *   відповіли порожньо (напр. відхилили фото) чи не за схемою: це про цей
+ *   скан більше, ніж відмови тих, що не відповіли зовсім;
+ * - GEMINI_UNREACHABLE — сервер не дістався до Google (DNS, мережа);
+ * - GEMINI_MODELS_UNAVAILABLE — моделі зі списку MODELS зняті (404): сервер
+ *   треба оновити;
+ * - GEMINI_REQUEST_FAILED — усе інше (напр. 400 з іншої причини).
+ * Ключ, зв'язок і зняті моделі — справа того, хто керує сервером, а не
+ * користувача: перевантаження чи ліміт минають самі.
+ */
+function scanFailedError(seen, models) {
+  const describe = (cause) => cause.response?.data?.error?.message || cause.message
+  const failed = (message, code, cause) => Object.assign(new Error(`${message}: ${describe(cause)}`), { status: 502, code, cause })
+  let error
+  if (seen.keyRejected) {
+    error = failed('Google rejected the Gemini API key', 'GEMINI_KEY_INVALID', seen.keyRejected)
+  } else if (seen.overloaded) {
+    error = new Error(`Gemini is overloaded: no model answered (last: ${describe(seen.overloaded)})`)
+    error.status = 503
+    error.code = 'GEMINI_OVERLOADED'
+    error.cause = seen.overloaded
+  } else if (seen.rateLimited) {
+    const now = Date.now()
+    const waits = models.filter((m) => !m.out && m.retryAt != null).map((m) => Math.ceil((m.retryAt - now) / 1000))
+    const retrySeconds = waits.length ? Math.max(1, Math.min(...waits)) : null
+    error = new Error(
+      retrySeconds
+        ? `Gemini rate limit exceeded (all available models). Try again in about ${retrySeconds} seconds.`
+        : 'Gemini rate limit exceeded (all available models). Try again later.',
+    )
+    error.status = 429
+    error.code = 'GEMINI_RATE_LIMITED'
+    if (retrySeconds) error.data = { retrySeconds }
+    error.cause = seen.rateLimited
+  } else if (seen.emptyAnswer) {
+    error = failed('Gemini did not return a recognized result', 'GEMINI_EMPTY_RESPONSE', seen.emptyAnswer)
+  } else if (seen.invalidAnswer) {
+    error = failed('Gemini returned invalid JSON', 'GEMINI_INVALID_JSON', seen.invalidAnswer)
+  } else if (seen.unreachable) {
+    error = failed('Could not connect to the Gemini API', 'GEMINI_UNREACHABLE', seen.unreachable)
+  } else if (seen.notFound) {
+    error = failed('The Gemini models this server uses are gone (404)', 'GEMINI_MODELS_UNAVAILABLE', seen.notFound)
+  } else {
+    error = new Error(`Failed to reach the Gemini API: ${seen.other ? describe(seen.other) : 'no model to try'}`)
+    error.status = 502
+    error.code = 'GEMINI_REQUEST_FAILED'
+    error.cause = seen.other
+  }
+  return error
 }
 
 /**
@@ -254,9 +544,15 @@ function formatCategoriesForPrompt(categories) {
  * інструкції найнадійніше. "Локаль" тут впливає лише на мову згенерованого
  * тексту (name нерозбірливої позиції, п.7 нижче) — саме це користувач і бачить.
  */
-function buildPrompt(categories, locale) {
+function buildPrompt(categories, locale, partCount) {
   const languageName = languageNameFor(locale)
-  return `You are reading a photo of a retail/purchase receipt for a family finance-tracking app.
+  // Довгий чек фронтенд надсилає частинами (див. scanReceipt.js's
+  // normalizeImages): цілим він зменшився б до нечитабельного.
+  const parts =
+    partCount > 1
+      ? `\n\nThe receipt is long, so it comes as ${partCount} images: consecutive parts of ONE receipt, top to bottom, cut between lines. Read them together as one receipt: list each item once, and remember that the discount lines under an item may continue at the top of the next part.`
+      : ''
+  return `You are reading a photo of a retail/purchase receipt for a family finance-tracking app.${parts}
 
 Task:
 1. List EVERY item/service on the receipt as a separate entry in "items" — do not merge or group items, even if they look related. Grouping is done later by the app.
@@ -280,25 +576,27 @@ Return the answer strictly following the given JSON schema.`
 }
 
 /**
- * Викликає Gemini (multimodal) з фото чека + списком категорій, повертає
+ * Викликає Gemini (multimodal) з фото чека (`images` — `{ base64, mimeType }`:
+ * одне, або частини довгого чека згори донизу) + списком категорій, повертає
  * розпарсений JSON-об'єкт за RECEIPT_SCHEMA. Не займається валідацією проти
  * реальних записів БД — це відповідальність виклику в scanReceipt.js.
  *
- * Моделі зі списку MODELS пробуються по черзі: як тільки поточна впирається
- * в ліміт запитів (429) чи стає недоступною (404/500/503/таймаут/обрив
- * з'єднання), запит повторюється на наступній моделі зі списку — і лише
- * якщо всі вони вичерпані або минув SCAN_DEADLINE_MS, користувач отримує
- * помилку.
+ * Моделі зі списку MODELS пробуються по черзі, а перевантажені — знову й
+ * знову, доки котрась не дасть придатну відповідь — порожня чи не за схемою
+ * означає перейти до іншої моделі (див. generateWithFallback): користувач
+ * отримує помилку, лише коли пробувати вже нічого або минув
+ * SCAN_DEADLINE_MS. `signal` скасовує скан, коли застосунок його закрив:
+ * тоді кидається RECEIPT_SCAN_CANCELLED, і Gemini більше не питають.
  *
  * `locale` — код мови інтерфейсу викликача (див. #util/locale), впливає
  * лише на мову згенерованого тексту в промпті (name), нічого не
  * ламає, якщо не переданий (тоді buildPrompt сам впаде на англійську).
- * Помилки нижче кидаються з `.code` (стабільний машинний ідентифікатор) —
+ * Помилки кидаються з `.code` (стабільний машинний ідентифікатор, див. scanFailedError) —
  * саме за ним фронтенд підбирає локалізований текст (див. frontend's
  * i18n/locales/*.ts, ключі receipts.scanErrors.*); `.message` лишається
  * англійською і призначений для логів/дебагу, а не для показу користувачу.
  */
-export async function extractReceiptFromImage({ imageBase64, mimeType, categories, locale }) {
+export async function extractReceiptFromImage({ images, categories, locale, signal }) {
   const apiKey = process.env.GEMINI_API_KEY
   if (!apiKey) {
     const error = new Error('GEMINI_API_KEY is not configured on the server')
@@ -313,8 +611,8 @@ export async function extractReceiptFromImage({ imageBase64, mimeType, categorie
       {
         role: 'user',
         parts: [
-          { text: buildPrompt(aliased, locale) },
-          { inline_data: { mime_type: mimeType, data: imageBase64 } },
+          { text: buildPrompt(aliased, locale, images.length) },
+          ...images.map(({ base64, mimeType }) => ({ inline_data: { mime_type: mimeType, data: base64 } })),
         ],
       },
     ],
@@ -332,84 +630,6 @@ export async function extractReceiptFromImage({ imageBase64, mimeType, categorie
     },
   }
 
-  const deadline = Date.now() + SCAN_DEADLINE_MS
-  let response
-  for (let i = 0; i < MODELS.length; i++) {
-    const model = MODELS[i]
-    const isLastModel = i === MODELS.length - 1
-    const startedAt = Date.now()
-    try {
-      response = await callModel(model, body, apiKey, deadline)
-      break
-    } catch (cause) {
-      const status = cause.response?.status
-      const outOfTime = deadline - Date.now() < MIN_ATTEMPT_MS
-
-      if (!isLastModel && !outOfTime) {
-        console.warn(
-          `[gemini] Модель "${model}" недоступна (${status || cause.code || cause.message}, ${Math.round((Date.now() - startedAt) / 1000)} с) — переходжу на "${MODELS[i + 1]}".`,
-        )
-        continue
-      }
-
-      if (!isLastModel) {
-        const error = new Error(
-          `Gemini did not answer within ${SCAN_DEADLINE_MS / 1000} s (last model "${model}": ${cause.response?.data?.error?.message || cause.message})`,
-        )
-        error.status = 502
-        error.code = 'GEMINI_REQUEST_FAILED'
-        error.cause = cause
-        throw error
-      }
-
-      if (status === 429) {
-        // На free tier це майже завжди вичерпана хвилинна/денна квота, а не
-        // миттєвий глюк — Google сам каже почекати десятки секунд
-        // (retryDelay). Усі моделі зі списку вичерпані, тож віддаємо .code +
-        // retrySeconds (коли Google його повернув) — саме за retrySeconds
-        // фронтенд підставляє реальний час очікування у локалізований текст
-        // (receipts.scanErrors.rateLimitedIn), а не парсить .message.
-        const retrySeconds = parseRetryDelaySeconds(cause)
-        const error = new Error(
-          retrySeconds
-            ? `Gemini rate limit exceeded (all available models). Try again in about ${Math.ceil(retrySeconds)} seconds.`
-            : 'Gemini rate limit exceeded (all available models). Try again later.',
-        )
-        error.status = 429
-        error.code = 'GEMINI_RATE_LIMITED'
-        if (retrySeconds) error.data = { retrySeconds: Math.ceil(retrySeconds) }
-        error.cause = cause
-        throw error
-      }
-
-      const error = new Error(
-        `Failed to reach the Gemini API: ${cause.response?.data?.error?.message || cause.message}`,
-      )
-      error.status = 502
-      error.code = 'GEMINI_REQUEST_FAILED'
-      error.cause = cause
-      throw error
-    }
-  }
-
-  const text = response.data?.candidates?.[0]?.content?.parts?.[0]?.text
-  if (!text) {
-    const finishReason = response.data?.candidates?.[0]?.finishReason
-    const error = new Error(
-      `Gemini did not return a recognized result (${finishReason || 'empty response'})`,
-    )
-    error.status = 502
-    error.code = 'GEMINI_EMPTY_RESPONSE'
-    throw error
-  }
-
-  try {
-    return unaliasCategories(JSON.parse(text), idOf)
-  } catch (cause) {
-    const error = new Error('Gemini returned invalid JSON')
-    error.status = 502
-    error.code = 'GEMINI_INVALID_JSON'
-    error.cause = cause
-    throw error
-  }
+  const parsed = await generateWithFallback(body, apiKey, signal)
+  return unaliasCategories(parsed, idOf)
 }

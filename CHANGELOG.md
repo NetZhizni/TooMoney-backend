@@ -3,6 +3,17 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-21
+
+### Fixed
+- Receipt scans no longer fail as soon as Gemini's free tier is busy. At busy hours Gemini turns down most requests with a 503 in a second or two, and the API gave up once every model had refused once. It now tries the overloaded models again, waiting a little longer each time, until one answers or 90 seconds have passed. A model that hasn't answered within 10 seconds gets another one started next to it, and whichever answers first is used.
+- A model whose daily quota is spent is skipped for the rest of the scan, and one over its per-minute limit is tried again when Google says it may be.
+- A scan that no model answered fails with `GEMINI_OVERLOADED` (HTTP 503) when Gemini was overloaded, and with `GEMINI_RATE_LIMITED` (429) only when every model was out of quota.
+- Long receipts are read correctly. `POST /api/receipts/scan` takes a long receipt as its parts, top to bottom (`parts: [{ image, mimeType }]`, up to 10), so that each stays legible; `image` is then ignored. Shrunk into one picture, a long receipt's text was too small to read, and amounts were misread.
+- When the app closes a receipt scan, the API stops asking Gemini. It used to go on with the scan for no one, using up the free tier's quota.
+- A failed receipt scan says why, where `GEMINI_REQUEST_FAILED` covered it all: `GEMINI_KEY_INVALID` when Google rejects the API key (the other models aren't tried then, as they share the key), `GEMINI_UNREACHABLE` when the server can't connect to Google, and `GEMINI_MODELS_UNAVAILABLE` when every model it uses is gone (404) and the server needs an update. `GEMINI_REQUEST_FAILED` remains for any other refusal.
+- An empty answer from Gemini, or one that isn't JSON with a list of items, no longer ends the scan: the next model is asked. `GEMINI_EMPTY_RESPONSE` and `GEMINI_INVALID_JSON` now mean that every model that answered did so. An answer Gemini splits into several parts is read whole, where only its first part was read before.
+
 ## [1.0.1] - 2026-12-21
 
 ### Fixed
